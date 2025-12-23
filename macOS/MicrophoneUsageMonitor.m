@@ -6,6 +6,7 @@ static NSString * const errorDomain = @"com.MicrophoneUsageMonitor";
 
 @property (nonatomic, assign) AudioDeviceID micDeviceID;
 @property (nonatomic, copy) void (^callback)(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses);
+@property (nonatomic, copy) void (^deviceChangeCallback)(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses);
 @property (nonatomic, copy) void (^storedCompletion)(BOOL microphoneActive, NSError * _Nullable error);
 
 - (AudioDeviceID)getDefaultInputDeviceIDWithError:(NSError **) error;
@@ -33,13 +34,18 @@ static AudioObjectPropertyAddress defaultInputDeviceAddress = (AudioObjectProper
 @implementation MicrophoneUsageMonitor {}
 
 - (void)restartMonitoring {
-  [self cleanup];
+  [self cleanupCallback];
 
   self.storedCompletion(NO, [self makeInfoErrorWithMessage: @"Waiting to restart monitoring..."]);
+
+  __weak typeof(self) weakSelf = self;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                  dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-       self.storedCompletion(NO, [self makeInfoErrorWithMessage: @"✅ Restarting monitoring"]);
-       [self startMonitoringInternal:self.storedCompletion];
+       __strong typeof(weakSelf) strongSelf = weakSelf;
+       if (!strongSelf) return;
+
+       strongSelf.storedCompletion(NO, [strongSelf makeInfoErrorWithMessage: @"✅ Restarting monitoring"]);
+       [strongSelf startMonitoringInternal:strongSelf.storedCompletion];
    });
   }
 
@@ -77,10 +83,12 @@ static AudioObjectPropertyAddress defaultInputDeviceAddress = (AudioObjectProper
     return;
   }
 
+  self.deviceChangeCallback = [self createMicrophoneCallback];
+
   OSStatus microphoneAddressStatus = AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject,
                                                          &defaultInputDeviceAddress,
                                                          dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
-                                                         [self createMicrophoneCallback]);
+                                                         self.deviceChangeCallback);
 
   if (microphoneAddressStatus != noErr) {
     completion(NO, [self makeErrorWithCode:microphoneAddressStatus message:@"Error in AudioObjectAddPropertyListenerBlock"]);
@@ -142,11 +150,16 @@ static AudioObjectPropertyAddress defaultInputDeviceAddress = (AudioObjectProper
   };
 }
 
-- (void (^)(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses))createCallback:(void (^)(BOOL microphoneActive, NSError * _Nullable error))completion 
+- (void (^)(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses))createCallback:(void (^)(BOOL microphoneActive, NSError * _Nullable error))completion
               micDeviceID:(AudioDeviceID)micDeviceID
               micPropertyAddress:(AudioObjectPropertyAddress)micPropertyAddress {
 
+  __weak typeof(self) weakSelf = self;
+
   return ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+
+    __strong typeof(weakSelf) strongSelf = weakSelf;
+    if (!strongSelf) return;
 
     UInt32 isAlive = 0;
     UInt32 size = sizeof(UInt32);
@@ -164,7 +177,7 @@ static AudioObjectPropertyAddress defaultInputDeviceAddress = (AudioObjectProper
     }
 
     if (isAlive == 0) {
-      NSError *error = [self makeInfoErrorWithMessage: @"Device is not alive - running status will not be valid"];
+      NSError *error = [strongSelf makeInfoErrorWithMessage: @"Device is not alive - running status will not be valid"];
       completion(NO, error);
       return;
     }
@@ -180,12 +193,12 @@ static AudioObjectPropertyAddress defaultInputDeviceAddress = (AudioObjectProper
     if (runningStatus == noErr) {
       completion((BOOL)isRunning, nil);
     } else {
-      completion(NO, [self makeInfoErrorWithMessage:@"Error in AudioObjectGetPropertyData - may be transient"]);
+      completion(NO, [strongSelf makeInfoErrorWithMessage:@"Error in AudioObjectGetPropertyData - may be transient"]);
     }
   };
 }
 
-- (void)cleanup {
+- (void)cleanupCallback {
   if (self.callback) {
     NSString *message = [NSString stringWithFormat:@"Removing AudioObjectRemovePropertyListenerBlock for micDeviceID: %u", self.micDeviceID];
     self.storedCompletion(NO, [self makeInfoErrorWithMessage: message]);
@@ -197,8 +210,20 @@ static AudioObjectPropertyAddress defaultInputDeviceAddress = (AudioObjectProper
   }
 }
 
+- (void)cleanupFinal {
+  [self cleanupCallback];
+
+  if (self.deviceChangeCallback) {
+    AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject,
+                                         &defaultInputDeviceAddress,
+                                         dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+                                         self.deviceChangeCallback);
+    self.deviceChangeCallback = nil;
+  }
+}
+
 - (void)stopMonitoring {
-  [self cleanup];
+  [self cleanupFinal];
 }
 
 - (void)dealloc {
